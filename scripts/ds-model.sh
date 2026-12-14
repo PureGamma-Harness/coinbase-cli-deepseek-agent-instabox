@@ -3,6 +3,7 @@
 #
 #   ds-model.sh --key-file /path/key.txt               # discover models, pick *flash*, configure, test
 #   ds-model.sh --key-file /path/key.txt --list-models # probe only, change nothing
+#   ds-model.sh --key-file /path/key.txt --dry-run     # discover and select only
 #   ds-model.sh --key-file /path/key.txt --model deepseek-flash
 #   ds-model.sh --key-file /path/key.txt --base https://api.deepseek.com
 #
@@ -13,6 +14,7 @@ BASE="https://api.deepseek.com"
 KEY_FILE=""
 MODEL=""
 LIST_ONLY=0
+DRY_RUN=0
 SKIP_TEST=0
 ENV_FILE="/data/home/.config/deepseek/env"
 CLAUDE_SETTINGS="/data/home/.claude/settings.json"
@@ -26,6 +28,7 @@ while [ $# -gt 0 ]; do
     --model)       MODEL="${2:?}";    shift 2 ;;
     --base)        BASE="${2:?}";     shift 2 ;;
     --list-models) LIST_ONLY=1;       shift ;;
+    --dry-run)     DRY_RUN=1;         shift ;;
     --no-test)     SKIP_TEST=1;       shift ;;
     -h|--help)     usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 64 ;;
@@ -83,10 +86,14 @@ if [ -z "$MODEL" ]; then
   echo "   re-run with --model <id>" >&2
   exit 2
 fi
-if ! grep -qxF "$MODEL" "$TMP/ids.txt"; then
+if ! grep -qxF -- "$MODEL" "$TMP/ids.txt"; then
   echo "!! warning: '$MODEL' is not in the endpoint's model list" >&2
 fi
 echo "== 2. model = $MODEL"
+if [ "$DRY_RUN" = "1" ]; then
+  echo "== --dry-run: nothing written, no inference requested"
+  exit 0
+fi
 
 export DS_KEY="$KEY" DS_MODEL="$MODEL" DS_BASE="$BASE" DS_TMP="$TMP"
 export DS_CLAUDE="$CLAUDE_SETTINGS" DS_CODEX="$CODEX_CONFIG" DS_ENV="$ENV_FILE"

@@ -17,6 +17,12 @@ else
   bad "agent.node.mjs 有失败"
 fi
 
+if node "$ROOT/tests/unit/relay.node.mjs"; then
+  ok "relay.node.mjs 模型选择与会话隔离"
+else
+  bad "relay.node.mjs 有失败"
+fi
+
 echo "语法检查"
 for f in "$ROOT"/telegram/*.mjs "$ROOT"/telegram/lib/*.mjs; do
   [ -f "$f" ] || continue

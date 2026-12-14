@@ -79,6 +79,12 @@ node telegram/bot.mjs --selftest        # 真跑一次 agent，不碰 Telegram�
 
 `/start` `/help` `/new` `/status` `/stop` `/model` `/backend` `/skills` `/mcp` `/id`
 
+## Flash 1214 和长任务
+
+- `/model flash` 和 `/model pro` 分别指向 `deepseek-flash` 和 `deepseek-v4-pro`。只有配置中列出的模型可供切换。自定义同名 ID 优先。官方 Flash 是滚动别名，2026-12-14 对应 1214。
+- 消息排队时就确定后端与模型。切换只影响后来提交的任务。相同对话、后端和模型可以继续上次成功的 Claude 会话。`/new` 清空当前组合的上下文，旧任务完成后不会把它恢复。
+- 只有收到成功结束事件、进程正常退出且回复非空时，才发送最终答案。长任务中途退出时先核实外部操作结果，避免重复执行。中继器不会自动重试。
+
 ## 改配置
 
 改 `config.json` 后重启服务。字段：

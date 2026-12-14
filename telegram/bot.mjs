@@ -14,6 +14,7 @@ import {
   buildCodexArgs as libCodexArgs,
   buildAgentEnv,
   portfolioHint,
+  selectModel,
   initAcc,
   applyEvent,
   parseLine,
@@ -30,7 +31,10 @@ const API = `https://api.telegram.org/bot${TOKEN}`;
 
 const DEFAULT_BACKEND = CFG.backend || "claude";
 const DEFAULT_MODEL = CFG.model || "deepseek-flash";
-const MODELS = CFG.models || ["deepseek-flash", "deepseek-v4-pro"];
+const MODELS = CFG.models ?? ["deepseek-flash", "deepseek-v4-pro"];
+if (!Array.isArray(MODELS) || MODELS.some(m => typeof m !== "string" || !m.trim())) {
+  throw new Error("config.models 必须是由非空模型 ID 组成的数组");
+}
 const HOME = process.env.HOME || "/data/home";
 const WORKDIR = CFG.workdir || HOME;
 const EDIT_MS = CFG.edit_interval_ms || 1200;
@@ -82,14 +86,20 @@ function chatState(chatId) {
   if (!c.model) c.model = DEFAULT_MODEL;
   return c;
 }
-function sessionKey(chatId) {
-  const c = chatState(chatId);
-  return `${chatId}:${c.backend}:${c.model}`;
+// Freeze the route at enqueue time, but read its latest completed session at launch.
+const generations = new Map();
+function routeFor(chatId) {
+  const { backend, model } = chatState(chatId);
+  const key = `${chatId}:${backend}:${model}`;
+  return { backend, model, key, generation: generations.get(key) ?? 0 };
 }
-function getSession(chatId) { return state.sessions[sessionKey(chatId)] || null; }
-function setSession(chatId, sid) {
-  if (sid) state.sessions[sessionKey(chatId)] = sid;
-  else delete state.sessions[sessionKey(chatId)];
+function current(route) {
+  return (generations.get(route.key) ?? 0) === route.generation;
+}
+function resetSession(chatId) {
+  const route = routeFor(chatId);
+  generations.set(route.key, route.generation + 1);
+  delete state.sessions[route.key];
   saveState();
 }
 
@@ -141,7 +151,7 @@ const HELP_TEXT = () => [
   ...COMMANDS.map((c) => `/${c.command} — ${c.description}`),
   "",
   "<b>当前状态</b>",
-  `后端 <code>${chatState(currentChatId).backend}</code> · 模型 <code>${chatState(currentChatId).model}</code>`,
+  `后端 <code>${chatState(currentChatId).backend}</code> · 模型 <code>${esc(chatState(currentChatId).model)}</code>`,
   "",
   "支持 MCP 工具与 skills，可以读写文件、跑命令、查资料。",
 ].join("\n");
@@ -159,27 +169,16 @@ function killRun(chatId) {
 
 // 参数拼装与事件折叠在 lib/agent.mjs 里（纯逻辑，可单测）。
 // 这里只负责把会话状态喂进去。
-function buildClaudeArgs(chatId, prompt) {
-  const c = chatState(chatId);
-  return libClaudeArgs({
-    model: c.model,
-    systemPrompt: SYSTEM_PROMPT,
-    sessionId: getSession(chatId),
-    prompt,
-  });
-}
-
-function buildCodexArgs(chatId, prompt) {
-  const c = chatState(chatId);
-  return libCodexArgs({ model: c.model, prompt });
-}
-
-function spawnAgent(chatId, prompt, onDelta, onThinking) {
-  const c = chatState(chatId);
-  const spec = c.backend === "codex" ? buildCodexArgs(chatId, prompt) : buildClaudeArgs(chatId, prompt);
+function spawnAgent(chatId, prompt, onDelta, onThinking, route = routeFor(chatId)) {
+  const spec = route.backend === "codex"
+    ? libCodexArgs({ model: route.model, prompt })
+    : libClaudeArgs({
+        model: route.model, systemPrompt: SYSTEM_PROMPT, prompt,
+        sessionId: current(route) ? state.sessions[route.key] : null,
+      });
 
   const env = buildAgentEnv({
-    model: c.model,
+    model: route.model,
     deepseekKey: CFG.deepseek_key,
     baseEnv: process.env,
     home: HOME,
@@ -204,31 +203,39 @@ function spawnAgent(chatId, prompt, onDelta, onThinking) {
       errOut += `spawn 错误: ${e.message}\n`;
     });
 
+    function consume(line) {
+      const ev = parseLine(line);
+      if (!ev) return;
+      const { state, changed } = applyEvent(acc, ev);
+      const beforeThink = acc.thinkChars;
+      acc = state;
+      if (changed) onDelta(acc.text);
+      if (acc.thinkChars !== beforeThink && onThinking) onThinking(acc.thinkChars);
+    }
+    child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
+      buf += chunk;
       let idx;
       while ((idx = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, idx);
+        consume(buf.slice(0, idx));
         buf = buf.slice(idx + 1);
-        const ev = parseLine(line);
-        if (!ev) continue;
-        const { state, changed } = applyEvent(acc, ev);
-        const beforeThink = acc.thinkChars;
-        acc = state;
-        if (changed) onDelta(acc.text);
-        if (acc.thinkChars !== beforeThink && onThinking) onThinking(acc.thinkChars);
       }
     });
+    child.stdout.on("end", () => { if (buf) consume(buf); });
 
     child.stderr.on("data", (c) => { errOut += c.toString("utf8"); });
 
     const finish = (code, signal) => {
       running.delete(String(chatId));
-      if (acc.sessionId) setSession(chatId, acc.sessionId);
       const text = (acc.finalResult || acc.text || "").trim();
+      const ok = !killed && !signal && code === 0 && acc.completed && !acc.resultError && !!text;
+      if (ok && chatId !== "selftest" && current(route) && acc.sessionId) {
+        state.sessions[route.key] = acc.sessionId;
+        saveState();
+      }
       resolve({
-        ok: !killed && !acc.resultError,
-        text,
+        ok,
+        text: ok ? text : "",
         code,
         signal,
         killed,
@@ -269,8 +276,7 @@ let currentChatId = null;
 const queue = [];
 let busy = false;
 
-async function handlePrompt(chatId, prompt, messageId) {
-  const c = chatState(chatId);
+async function handlePrompt(chatId, prompt, messageId, route = routeFor(chatId)) {
   // 占位消息
   let streamingMsg = null;
   try {
@@ -340,7 +346,7 @@ async function handlePrompt(chatId, prompt, messageId) {
   const typingTimer = setInterval(() => {
     tg("sendChatAction", { chat_id: chatId, action: "typing" }, { silent: true }).catch(() => {});
   }, 4500);
-  const res = await spawnAgent(chatId, prompt, onDelta, onThinking);
+  const res = await spawnAgent(chatId, prompt, onDelta, onThinking, route);
   clearInterval(typingTimer);
   if (editTimer) { clearTimeout(editTimer); editTimer = null; }
   if (inflight) { try { await inflight; } catch { /* 忽略 */ } }
@@ -357,9 +363,8 @@ async function handlePrompt(chatId, prompt, messageId) {
     await sendText(chatId, "⏹ 已中断（/stop）");
     return;
   }
-  if (!res.text) {
-    const why = res.resultError || res.errOut || "没有返回内容";
-    await sendText(chatId, `⚠️ 生成失败：\n<pre>${esc(why.slice(0, 1200))}</pre>`);
+  if (!res.ok) {
+    await sendText(chatId, "⚠️ 本轮未收到完整的成功回复。请先核对任务状态，避免重复执行。");
     return;
   }
 
@@ -417,12 +422,12 @@ async function cmdStart(chatId) {
 
 async function cmdStatus(chatId) {
   const c = chatState(chatId);
-  const sid = getSession(chatId);
+  const sid = state.sessions[routeFor(chatId).key];
   const r = running.get(String(chatId));
   const lines = [
     "<b>📊 当前状态</b>",
     `后端：<code>${c.backend}</code>`,
-    `模型：<code>${c.model}</code>`,
+    `模型：<code>${esc(c.model)}</code>`,
     `工作目录：<code>${WORKDIR}</code>`,
     `会话：${sid ? `<code>${sid.slice(0, 8)}…</code>（续接中）` : "新会话"}`,
     `运行中：${r ? `是（${((Date.now() - r.startedAt) / 1000).toFixed(0)}s）` : "否"}`,
@@ -437,19 +442,22 @@ async function cmdModel(chatId, arg) {
   if (!arg) {
     await sendText(chatId, [
       "<b>🧠 模型</b>",
-      ...MODELS.map((m) => `${m === c.model ? "●" : "○"} <code>${m}</code>`),
+      ...MODELS.map((m) => `${m === c.model ? "●" : "○"} <code>${esc(m)}</code>`),
       "",
-      "切换：<code>/model deepseek-v4-pro</code>",
+      "用 /model 加上方模型 ID 切换。",
+      ...(MODELS.includes("deepseek-flash") && !MODELS.includes("flash")
+        ? ["<code>/model flash</code> 使用官方滚动别名 deepseek-flash（2026-12-14 对应 1214）。"] : []),
     ].join("\n"), "HTML");
     return;
   }
-  if (!MODELS.includes(arg)) {
-    await sendText(chatId, `不支持 <code>${esc(arg)}</code>。可选：${MODELS.map((m) => `<code>${m}</code>`).join("、")}`, "HTML");
+  const model = selectModel(arg, MODELS);
+  if (!model) {
+    await sendText(chatId, `不支持 <code>${esc(arg)}</code>。可选：${MODELS.map((m) => `<code>${esc(m)}</code>`).join("、")}`, "HTML");
     return;
   }
-  c.model = arg;
+  c.model = model;
   saveState();
-  await sendText(chatId, `✅ 模型已切到 <code>${arg}</code>（新会话上下文，因为不同模型的会话不通用）`, "HTML");
+  await sendText(chatId, `✅ 后续消息使用 <code>${esc(model)}</code>，已提交的任务保持原模型。`, "HTML");
 }
 
 async function cmdBackend(chatId, arg) {
@@ -627,7 +635,7 @@ async function handleUpdate(u) {
       case "start": return cmdStart(chatId);
       case "help": return cmdStart(chatId);
       case "new": {
-        setSession(chatId, null);
+        resetSession(chatId);
         return sendText(chatId, "🆕 已开启新会话，之前的上下文不再带入。");
       }
       case "status": return cmdStatus(chatId);
@@ -649,7 +657,7 @@ async function handleUpdate(u) {
     }
   }
 
-  queue.push({ chatId, prompt: text, messageId: msg.message_id });
+  queue.push({ chatId, prompt: text, messageId: msg.message_id, route: routeFor(chatId) });
   pump();
 }
 
@@ -661,7 +669,7 @@ async function pump() {
       const job = queue.shift();
       try {
         await tg("sendChatAction", { chat_id: job.chatId, action: "typing" }, { silent: true });
-        await handlePrompt(job.chatId, job.prompt, job.messageId);
+        await handlePrompt(job.chatId, job.prompt, job.messageId, job.route);
       } catch (e) {
         log(`处理失败: ${e.stack || e.message}`);
         await sendText(job.chatId, `⚠️ 出错：${esc(e.message)}`, "HTML");

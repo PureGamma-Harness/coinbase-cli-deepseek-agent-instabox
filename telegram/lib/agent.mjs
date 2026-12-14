@@ -4,6 +4,14 @@
 // 一行 stream-json 事件怎么折叠进累加器。
 // 真正 spawn 进程、写文件、发消息都留在 bot.mjs，方便单独测这些逻辑。
 
+/** Respect exact deployment names before interpreting a Telegram shortcut. */
+export function selectModel(arg, offered) {
+  if (!Array.isArray(offered) || typeof arg !== "string" || !arg.trim()) return null;
+  if (offered.includes(arg)) return arg;
+  const id = arg === "flash" ? "deepseek-flash" : arg === "pro" ? "deepseek-v4-pro" : null;
+  return id && offered.includes(id) ? id : null;
+}
+
 /** 拼 claude 的参数。有 sessionId 就续接会话。 */
 export function buildClaudeArgs({ model, systemPrompt, sessionId, prompt }) {
   const args = [
@@ -57,6 +65,7 @@ export function initAcc() {
     finalResult: null,
     usage: null,
     resultError: null,
+    completed: false,
   };
 }
 
@@ -102,13 +111,12 @@ export function applyEvent(state, ev) {
     }
   }
 
-  // codex 的增量：它给的是整段快照而不是 delta，所以只在变长时替换，
-  // 否则会把已经显示的内容缩短。
+  // 更新快照可能倒退。最终消息即使比工具调用前的进度说明短也要采用。
   if (ev.type === "item.completed" || ev.type === "item.updated") {
     const it = ev.item || {};
     if (it.type === "agent_message" || it.type === "assistant_message") {
       const t = it.text || it.content || "";
-      if (t && t.length >= st.text.length) {
+      if (typeof t === "string" && t && (ev.type === "item.completed" || t.length >= st.text.length)) {
         st.text = t;
         changed = true;
       }
@@ -117,17 +125,21 @@ export function applyEvent(state, ev) {
 
   // claude 的收尾：result 里的文本是权威版本
   if (ev.type === "result") {
+    st.completed = true;
     if (ev.session_id) st.sessionId = ev.session_id;
     if (typeof ev.result === "string" && ev.result.length) st.finalResult = ev.result;
     if (ev.usage) st.usage = ev.usage;
-    if (ev.subtype && ev.subtype !== "success") {
-      st.resultError = ev.subtype + (ev.error ? `: ${ev.error}` : "");
+    if (ev.is_error === true || (ev.subtype && ev.subtype !== "success")) {
+      st.resultError = (ev.is_error === true ? "result_error" : ev.subtype) + (ev.error ? `: ${ev.error}` : "");
     }
   }
 
   // codex 的收尾
-  if (ev.type === "turn.completed" && ev.usage) {
-    st.usage = ev.usage;
+  if (ev.type === "turn.completed") {
+    st.completed = true;
+    if (ev.usage) st.usage = ev.usage;
+  } else if (ev.type === "turn.failed") {
+    st.resultError = "turn.failed";
   }
 
   return { state: st, changed };
