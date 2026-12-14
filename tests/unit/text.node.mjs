@@ -16,6 +16,11 @@ const c2=splitChunks(longNoLine, 3800);
 t(c2.every(c=>c.length<=3800),"无换行长文每块都 ≤ 上限",c2.map(c=>c.length).join(","));
 t(c2.join("")===longNoLine,"拼回去不丢字符");
 
+t(splitPairs("Flash 1214\n已生成 2 页\n等待复核").length === 1, "短状态只发一条消息");
+const query = "报告?a=1&b=" + "字段🍓".repeat(6000);
+const queryPairs = splitPairs(query);
+t(queryPairs.length < 10 && queryPairs.map(p=>p.raw).join("") === query, "无分号的 & 不导致后续每字一条消息");
+
 // 3 优先在换行处切
 const lines=Array.from({length:400},(_,i)=>`第 ${i} 行内容`).join("\n");
 const c3=splitChunks(lines, 500);

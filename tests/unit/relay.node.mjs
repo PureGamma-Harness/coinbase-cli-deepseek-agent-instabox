@@ -38,7 +38,7 @@ test("queue, /model, /new and interrupted output preserve per-model context", as
   process.env.TG_AGENT_DIR = dir;
   process.env.CB_CONFIG = join(dir, "unused");
   writeFileSync(join(dir, "config.json"), JSON.stringify({
-    token: "fixture", allowed_chat_ids: [17], workdir: dir, max_run_ms: 4000,
+    token: "fixture", allowed_chat_ids: [17, 18], workdir: dir, max_run_ms: 4000,
   }));
   const replies = [], runs = [];
   const realSpawn = childProcess.spawn, realFetch = globalThis.fetch;
@@ -62,7 +62,7 @@ test("queue, /model, /new and interrupted output preserve per-model context", as
   };
   syncBuiltinESMExports();
   const bot = await import("../../telegram/bot.mjs");
-  const send = text => bot.handleUpdate({ message: { chat: { id: 17 }, text } });
+  const send = (text, id = 17) => bot.handleUpdate({ message: { chat: { id }, text } });
   async function finish(i, events, code = 0) {
     const { child } = runs[i];
     // Deliberately omit the final newline and split a UTF-8 code point.
@@ -81,7 +81,12 @@ test("queue, /model, /new and interrupted output preserve per-model context", as
   await send("/model pro");
   await tick();
   assert.equal(runs.length, 1);
+  await send("/status");
+  assert.match(replies.at(-1), /下一条.*deepseek-v4-pro/);
+  assert.match(replies.at(-1), /执行中.*deepseek-flash/);
+  assert.match(replies.at(-1), /待执行.*1/);
   await finish(0, result("flash-session"));
+  assert.ok(replies.some(s => s.includes("你好") && s.includes("deepseek-flash")));
   assert.equal(runs[1].args[runs[1].args.indexOf("--model") + 1], "deepseek-flash");
   assert.ok(runs[1].args.includes("flash-session"));
   assert.ok(replies.some(text => text.includes("你好")));
@@ -103,7 +108,53 @@ test("queue, /model, /new and interrupted output preserve per-model context", as
   assert.ok(runs[4].args.includes("flash-next"));
   await finish(4, result("bad-exit"), 1);
   assert.match(replies.at(-1), /未收到完整/);
+  // Stop queued work for the selected model via /new. Other routes survive.
+  await send("old active");
+  await tick();
+  assert.ok(runs[5].args.includes("flash-next"));
+  await send("old waiting");
+  await send("/model pro");
+  await send("keep pro");
+  await send("/model flash");
+  await send("/new");
+  assert.match(replies.at(-1), /取消.*1/);
+  await finish(5, result("obsolete-flash"));
+  assert.ok(runs[6].args.includes("deepseek-v4-pro"));
+  assert.equal(runs[6].child.stdin.read().toString(), "keep pro");
+  await send("also waiting");
+  await send("other chat", 18);
+  await send("/stop all");
+  await tick();
+  assert.equal(runs[7].child.stdin.read().toString(), "other chat");
+  await finish(7, result("other"));
+  await send("start fresh");
+  await tick();
+  assert.ok(!runs[8].args.includes("--resume"));
+  await finish(8, result("fresh"));
+  // A stop during the Telegram placeholder request must beat CLI startup.
+  let release;
+  const normalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    if (url.endsWith("/sendMessage") && JSON.parse(opts.body).text === "▌") {
+      await new Promise(resolve => { release = resolve; });
+    }
+    return normalFetch(url, opts);
+  };
+  await send("cancel while starting");
+  await tick();
+  await send("/stop");
+  release();
+  await tick();
+  assert.equal(runs.length, 9);
+  globalThis.fetch = normalFetch;
+  await send("broken input");
+  await tick();
+  runs[9].child.stdin.emit("error", new Error("fixture broken pipe"));
+  await finish(9, result("must-not-replace-session"));
+  assert.match(replies.at(-1), /未收到完整/);
   await delay(450);
   const saved = JSON.parse(readFileSync(join(dir, "state.json"), "utf8"));
-  assert.deepEqual(saved.sessions, { "17:claude:deepseek-flash": "flash-next" });
+  assert.deepEqual(saved.sessions, {
+    "17:claude:deepseek-flash": "fresh", "18:claude:deepseek-flash": "other",
+  });
 });

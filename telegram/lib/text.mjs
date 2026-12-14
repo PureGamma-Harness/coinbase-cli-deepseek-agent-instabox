@@ -25,15 +25,6 @@ function avoidSurrogate(s, cut) {
   return cut;
 }
 
-// 不要切断 HTML 实体：&amp; 切成 &am + p; 会让 parse_mode=HTML 直接 400
-function avoidEntity(s, cut) {
-  const amp = s.lastIndexOf("&", cut - 1);
-  if (amp === -1) return cut;
-  const semi = s.indexOf(";", amp);
-  if (semi === -1 || semi >= cut) return amp;
-  return cut;
-}
-
 // 把原文切成若干段，每段同时给出原文与转义后的 HTML。
 // 切点是"转义后长度不超过 max"的最右位置，并优先落在换行之后。
 export function splitPairs(rawText, max = SAFE_BUDGET) {
@@ -43,7 +34,7 @@ export function splitPairs(rawText, max = SAFE_BUDGET) {
   while (i < s.length) {
     // 二分：最大的 j 使 esc(s[i..j]) 不超过 max
     let lo = i;
-    let hi = s.length - 1;
+    let hi = Math.min(s.length, i + max) - 1;
     let best = i;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
@@ -58,11 +49,14 @@ export function splitPairs(rawText, max = SAFE_BUDGET) {
     if (cut <= i) cut = i + 1; // 极端情况：单个字符就超限，硬切一个字，避免死循环
 
     // 优先在换行之后切（不超过回退 1200 字符，否则这个换行不划算）
-    const nl = s.lastIndexOf("\n", cut - 1);
-    if (nl > i && cut - nl <= 1200) cut = nl + 1;
+    if (cut < s.length) {
+      const offset = Math.max(i, cut - 1200);
+      const nl = s.slice(offset, cut).lastIndexOf("\n");
+      if (nl >= 0 && offset + nl > i) cut = offset + nl + 1;
+    }
 
     cut = avoidSurrogate(s, cut);
-    cut = avoidEntity(s, cut);
+    // 原文的 & 会在每段内完整转义。原始查询串不一定有分号。
     if (cut <= i) cut = i + 1;
 
     const piece = s.slice(i, cut);

@@ -8,7 +8,7 @@
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync, readdirSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { esc, splitChunks, splitHtml } from "./lib/text.mjs";
+import { esc, splitChunks, splitPairs } from "./lib/text.mjs";
 import {
   buildClaudeArgs as libClaudeArgs,
   buildCodexArgs as libCodexArgs,
@@ -130,7 +130,7 @@ const COMMANDS = [
   { command: "help", description: "显示全部命令说明" },
   { command: "new", description: "开启新会话（清空上下文）" },
   { command: "status", description: "查看当前后端、模型、会话状态" },
-  { command: "stop", description: "中断正在生成的回答" },
+  { command: "stop", description: "停止当前任务，/stop all 同时清空本聊天队列" },
   { command: "model", description: "查看或切换模型（如 /model deepseek-v4-pro）" },
   { command: "backend", description: "切换后端 claude / codex" },
   { command: "skills", description: "列出已安装的 skills" },
@@ -157,13 +157,35 @@ const HELP_TEXT = () => [
 ].join("\n");
 
 // ---------- Agent 调用 ----------
-const running = new Map(); // chatId -> { child, startedAt }
+const running = new Map();
+const queue = [];
+// One queue worker. A task waiting for Telegram's placeholder has no child yet.
+let preparing = null;
 
-function killRun(chatId) {
-  const r = running.get(String(chatId));
-  if (!r) return false;
-  try { r.child.kill("SIGKILL"); } catch { /* 已退出 */ }
-  running.delete(String(chatId));
+function cancelWaiting(chatId, routeKey) {
+  let count = 0;
+  if (preparing?.chatId === chatId && !preparing.cancelled &&
+      (!routeKey || preparing.route.key === routeKey)) {
+    preparing.cancelled = true;
+    count++;
+  }
+  for (let i = queue.length - 1; i >= 0; i--) {
+    if (queue[i].chatId === chatId && (!routeKey || queue[i].route.key === routeKey)) {
+      queue.splice(i, 1);
+      count++;
+    }
+  }
+  return count;
+}
+
+function stopRun(chatId) {
+  if (preparing?.chatId === chatId && !preparing.cancelled) {
+    preparing.cancelled = true;
+    return true;
+  }
+  const job = running.get(String(chatId));
+  if (!job) return false;
+  job.stop();
   return true;
 }
 
@@ -186,20 +208,25 @@ function spawnAgent(chatId, prompt, onDelta, onThinking, route = routeFor(chatId
 
   return new Promise((resolve) => {
     const child = spawn(spec.cmd, spec.args, { cwd: WORKDIR, env, stdio: ["pipe", "pipe", "pipe"] });
-    running.set(String(chatId), { child, startedAt: Date.now() });
+    let killed = false;
+    let timedOut = false;
+    let processError = false;
     const maxMs = CFG.max_run_ms || 900000;
-    const hardTimer = setTimeout(() => {
-      try { child.kill("SIGKILL"); } catch { /* 已退出 */ }
-      errOut += `\n超过最大运行时长 ${Math.round(maxMs / 1000)}s，已强制结束。`;
-    }, maxMs);
-    child.on("close", () => clearTimeout(hardTimer));
-
+    function stop(timeout = false) {
+      if (killed || timedOut) return;
+      timedOut = timeout;
+      killed = !timeout;
+      try { child.kill("SIGKILL"); } catch { /* already closed */ }
+    }
+    running.set(String(chatId), { route, startedAt: Date.now(), stop });
+    const hardTimer = setTimeout(() => stop(true), maxMs);
+    child.once("close", () => clearTimeout(hardTimer));
     let acc = initAcc();
     let errOut = "";
     let buf = "";
-    let killed = false;
-
+    child.stdin.on("error", () => { processError = true; });
     child.on("error", (e) => {
+      processError = true;
       errOut += `spawn 错误: ${e.message}\n`;
     });
 
@@ -228,7 +255,7 @@ function spawnAgent(chatId, prompt, onDelta, onThinking, route = routeFor(chatId
     const finish = (code, signal) => {
       running.delete(String(chatId));
       const text = (acc.finalResult || acc.text || "").trim();
-      const ok = !killed && !signal && code === 0 && acc.completed && !acc.resultError && !!text;
+      const ok = !processError && !timedOut && !killed && !signal && code === 0 && acc.completed && !acc.resultError && !!text;
       if (ok && chatId !== "selftest" && current(route) && acc.sessionId) {
         state.sessions[route.key] = acc.sessionId;
         saveState();
@@ -239,6 +266,7 @@ function spawnAgent(chatId, prompt, onDelta, onThinking, route = routeFor(chatId
         code,
         signal,
         killed,
+        timedOut,
         errOut: errOut.trim(),
         sessionId: acc.sessionId,
         usage: acc.usage,
@@ -248,35 +276,16 @@ function spawnAgent(chatId, prompt, onDelta, onThinking, route = routeFor(chatId
 
     child.on("close", (code, signal) => finish(code, signal));
 
-    const origKill = killRun;
-    // 让 /stop 能标记 killed
-    const tracker = running.get(String(chatId));
-    if (tracker) {
-      tracker.markKilled = () => { killed = true; };
-      tracker.resolveIfNeeded = () => {};
-    }
-
     if (spec.stdin !== null && spec.stdin !== undefined) child.stdin.write(spec.stdin);
     child.stdin.end();  // 必须关闭：否则 codex 会一直等 stdin EOF
   });
 }
 
-// 让 /stop 同时标记 killed 标志
-const _origKillRun = killRun;
-function stopRun(chatId) {
-  const r = running.get(String(chatId));
-  if (!r) return false;
-  if (typeof r.markKilled === "function") r.markKilled();
-  try { r.child.kill("SIGKILL"); } catch { /* 已退出 */ }
-  return true;
-}
-
 // ---------- 单次对话处理 ----------
 let currentChatId = null;
-const queue = [];
 let busy = false;
 
-async function handlePrompt(chatId, prompt, messageId, route = routeFor(chatId)) {
+async function handlePrompt(chatId, prompt, messageId, route = routeFor(chatId), job = null) {
   // 占位消息
   let streamingMsg = null;
   try {
@@ -346,19 +355,28 @@ async function handlePrompt(chatId, prompt, messageId, route = routeFor(chatId))
   const typingTimer = setInterval(() => {
     tg("sendChatAction", { chat_id: chatId, action: "typing" }, { silent: true }).catch(() => {});
   }, 4500);
-  const res = await spawnAgent(chatId, prompt, onDelta, onThinking, route);
-  clearInterval(typingTimer);
-  if (editTimer) { clearTimeout(editTimer); editTimer = null; }
-  if (inflight) { try { await inflight; } catch { /* 忽略 */ } }
+  let res;
+  try {
+    if (job) preparing = null;
+    // No await between the last cancellation check and child registration.
+    if (job?.cancelled || !current(route)) return;
+    res = await spawnAgent(chatId, prompt, onDelta, onThinking, route);
+  } finally {
+    clearInterval(typingTimer);
+    if (editTimer) clearTimeout(editTimer);
+    if (inflight) { try { await inflight; } catch { /* 忽略 */ } }
+    if (streamingMsg) {
+      try { await tg("deleteMessage", { chat_id: chatId, message_id: streamingMsg.message_id }, { silent: true }); } catch { /* 忽略 */ }
+    }
+  }
 
   const elapsed = ((Date.now() - started) / 1000).toFixed(1);
   log(`完成 chat=${chatId} 用时=${elapsed}s 增量=${deltaCount}次 编辑=${editCount}次 字数=${(res.text || "").length}`);
 
-  // 收尾：删占位消息，发最终内容
-  if (streamingMsg) {
-    try { await tg("deleteMessage", { chat_id: chatId, message_id: streamingMsg.message_id }, { silent: true }); } catch { /* 忽略 */ }
+  if (res.timedOut) {
+    await sendText(chatId, "⚠️ 本轮执行超时。请核对外部任务状态，避免重复执行。");
+    return;
   }
-
   if (res.killed) {
     await sendText(chatId, "⏹ 已中断（/stop）");
     return;
@@ -368,23 +386,24 @@ async function handlePrompt(chatId, prompt, messageId, route = routeFor(chatId))
     return;
   }
 
-  const footer = [];
+  const label = Array.from(route.model).slice(0, 32).join("");
+  const footer = [esc(label)];
+  if (job) footer.push(`等候 ${((started - job.queuedAt) / 1000).toFixed(1)}s`);
   if (res.usage) {
     const i = res.usage.input_tokens ?? res.usage.prompt_tokens;
     const o = res.usage.output_tokens ?? res.usage.completion_tokens;
-    if (i != null || o != null) footer.push(`↑${i ?? "?"} ↓${o ?? "?"}`);
+    if (i != null || o != null) footer.push(`↑${Number.isSafeInteger(i) ? i : "?"} ↓${Number.isSafeInteger(o) ? o : "?"}`);
   }
   footer.push(`${elapsed}s`);
 
-  const htmlChunks = splitHtml(res.text);
-  const rawChunks = splitChunks(res.text);
-  for (let i = 0; i < htmlChunks.length; i++) {
-    const isLast = i === htmlChunks.length - 1;
-    const body = `<pre>${htmlChunks[i]}</pre>` + (isLast ? `\n<i>${footer.join(" · ")}</i>` : "");
+  const chunks = splitPairs(res.text);
+  for (let i = 0; i < chunks.length; i++) {
+    const isLast = i === chunks.length - 1;
+    const body = `<pre>${chunks[i].html}</pre>` + (isLast ? `\n<i>${footer.join(" · ")}</i>` : "");
     const sent = await trySendHtml(chatId, body);
     if (!sent) {
       // HTML 被拒（极少见）就退回纯文本，内容不能丢
-      const text = rawChunks[i] ?? "";
+      const text = chunks[i].raw;
       if (text) await sendText(chatId, text);
     }
   }
@@ -424,13 +443,17 @@ async function cmdStatus(chatId) {
   const c = chatState(chatId);
   const sid = state.sessions[routeFor(chatId).key];
   const r = running.get(String(chatId));
+  const starting = preparing?.chatId === chatId && !preparing.cancelled ? preparing : null;
+  const active = r || starting;
+  const waiting = queue.filter(job => job.chatId === chatId).length;
   const lines = [
     "<b>📊 当前状态</b>",
     `后端：<code>${c.backend}</code>`,
-    `模型：<code>${esc(c.model)}</code>`,
-    `工作目录：<code>${WORKDIR}</code>`,
-    `会话：${sid ? `<code>${sid.slice(0, 8)}…</code>（续接中）` : "新会话"}`,
-    `运行中：${r ? `是（${((Date.now() - r.startedAt) / 1000).toFixed(0)}s）` : "否"}`,
+    `下一条消息：<code>${esc(c.model)}</code>`,
+    `工作目录：<code>${esc(WORKDIR)}</code>`,
+    `会话：${sid ? `<code>${esc(sid.slice(0, 8))}…</code>（续接中）` : "新会话"}`,
+    active ? `${r ? "执行中" : "启动中"}：<code>${esc(active.route.backend)} / ${esc(active.route.model)}</code>` : "当前没有执行中的任务",
+    `待执行：${waiting} 条`,
     "",
     "改动用 /new 清空上下文，用 /model 或 /backend 切换。",
   ];
@@ -635,13 +658,17 @@ async function handleUpdate(u) {
       case "start": return cmdStart(chatId);
       case "help": return cmdStart(chatId);
       case "new": {
+        const count = cancelWaiting(chatId, routeFor(chatId).key);
         resetSession(chatId);
-        return sendText(chatId, "🆕 已开启新会话，之前的上下文不再带入。");
+        return sendText(chatId, `🆕 已开启新会话，取消同一模型与后端尚未启动的 ${count} 条消息。已启动的任务仍会结束。需要中断请用 /stop。`);
       }
       case "status": return cmdStatus(chatId);
       case "stop": {
+        if (arg && arg !== "all") return sendText(chatId, "用 /stop 停当前任务，或 /stop all 同时清空本聊天队列。");
         const ok = stopRun(chatId);
-        return sendText(chatId, ok ? "⏹ 已发送中断信号" : "当前没有正在生成的任务");
+        const count = arg === "all" ? cancelWaiting(chatId) : 0;
+        const message = ok ? "⏹ 已请求中断当前任务" : "当前没有正在生成的任务";
+        return sendText(chatId, arg === "all" ? `${message}，取消排队消息 ${count} 条。` : message);
       }
       case "model": return cmdModel(chatId, arg);
       case "backend": return cmdBackend(chatId, arg);
@@ -657,7 +684,7 @@ async function handleUpdate(u) {
     }
   }
 
-  queue.push({ chatId, prompt: text, messageId: msg.message_id, route: routeFor(chatId) });
+  queue.push({ chatId, prompt: text, messageId: msg.message_id, route: routeFor(chatId), queuedAt: Date.now() });
   pump();
 }
 
@@ -667,12 +694,15 @@ async function pump() {
   try {
     while (queue.length) {
       const job = queue.shift();
+      preparing = job;
       try {
         await tg("sendChatAction", { chat_id: job.chatId, action: "typing" }, { silent: true });
-        await handlePrompt(job.chatId, job.prompt, job.messageId, job.route);
+        if (!job.cancelled) await handlePrompt(job.chatId, job.prompt, job.messageId, job.route, job);
       } catch (e) {
         log(`处理失败: ${e.stack || e.message}`);
-        await sendText(job.chatId, `⚠️ 出错：${esc(e.message)}`, "HTML");
+        await sendText(job.chatId, "⚠️ 处理失败，请核对任务状态。").catch(() => {});
+      } finally {
+        preparing = null;
       }
     }
   } finally {
