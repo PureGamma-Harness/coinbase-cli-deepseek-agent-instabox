@@ -4,11 +4,15 @@
 [![version](https://img.shields.io/badge/version-1.1.0-blue.svg)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-把 **Coinbase for Agents CLI**、**DeepSeek V4.1 Flash** 和 **Telegram 中继器** 三件事，在一台 instabox 云主机上配成一套可用、可自愈、开机自动恢复的 agent 环境。
+把 **Coinbase for Agents CLI**、**DeepSeek V4.1 Flash 1214** 和 **Telegram 中继器** 三件事，在一台 instabox 云主机上配成一套可用、可自愈、开机自动恢复的 agent 环境。
 
 目标很具体：**在手机上用中文跟自己的交易服务器对话**，让它查余额、看行情、下单。
 
 ---
+
+## DeepSeek V4.1 Flash 1214
+
+[官方更新说明](https://api-docs.deepseek.com/zh-cn/updates/)确认 API 沿用 `deepseek-flash`。运行 `scripts/ds-model.sh` 自动选型时，即使旧别名排在前面，也优先选择该 ID。显式 `--model` 仍优先。自托管服务可先用 `--list-models` 核对可用名称。模型更新不改变账户、交易授权或桌面权限。
 
 ## 它能做什么
 

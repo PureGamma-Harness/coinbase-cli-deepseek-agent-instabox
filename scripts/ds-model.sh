@@ -3,7 +3,7 @@
 #
 #   ds-model.sh --key-file /path/key.txt               # discover models, pick *flash*, configure, test
 #   ds-model.sh --key-file /path/key.txt --list-models # probe only, change nothing
-#   ds-model.sh --key-file /path/key.txt --model deepseek-chat
+#   ds-model.sh --key-file /path/key.txt --model deepseek-flash
 #   ds-model.sh --key-file /path/key.txt --base https://api.deepseek.com
 #
 # Nothing is written unless the key verifies against the endpoint.
@@ -66,7 +66,12 @@ PY
 [ "$LIST_ONLY" = "1" ] && { echo "== --list-models: nothing written"; exit 0; }
 
 if [ -z "$MODEL" ]; then
-  MODEL="$(grep -i 'flash' "$TMP/ids.txt" | head -1 || true)"
+  # Official Flash follows the current release even when legacy aliases sort first.
+  if grep -Fxq 'deepseek-flash' "$TMP/ids.txt"; then
+    MODEL="deepseek-flash"
+  else
+    MODEL="$(grep -im1 'flash' "$TMP/ids.txt" || true)"
+  fi
   if [ -z "$MODEL" ]; then
     n="$(wc -l < "$TMP/ids.txt")"
     if [ "$n" = "1" ]; then MODEL="$(head -1 "$TMP/ids.txt")"; fi
